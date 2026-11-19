@@ -40,6 +40,7 @@ O pipeline separa **leitor** e **processador**: o leitor drena o WebSocket e man
 - `observed_at` / `detect_latency_ms` — instante de **chegada** do frame e quanto tempo passou até o evento ser gravado. Isso mede processamento, não o atraso da fonte.
 - `captured_at` / `capture_age_ms` — instante **gravado no OSD** da imagem e a idade do conteúdo na emissão. É a medida honesta de frescor: um frame pode ter `detect_latency_ms` de 50 ms e `capture_age_ms` de 5 h.
 - `CAPTURE_AGE_WARN_SECONDS` / `CAPTURE_AGE_FAIL_SECONDS` — aviso e violação. Acima do limite de falha o alerta ganha `⚠️ Conteúdo atrasado`, o relatório mostra o frescor da janela e o watchdog registra `frescura violada` em `ERROR`.
+- `CAPTURE_AGE_FAIL_PERSIST_SECONDS` — violação sustentada: idade acima do limite de falha por esse tempo contínuo dispara o resync mesmo abaixo de `CAPTURE_AGE_RESYNC_SECONDS` (fecha a banda morta em que o platô de backlog vivia). Pico transitório não dispara; idade desconhecida (OSD ilegível) não conta como evidência.
 - `ALERT_MAX_LATENCY_SECONDS` — acima disso o alerta marca atraso de **processamento** e o log registra a violação.
 - A análise semântica só entra na fila com evidência de pessoa, animal ou veículo acima de `ANALYSIS_MIN_AREA_PX`/`ANALYSIS_MIN_CONF`; variação de cena (vento, chuva, vegetação) não gera análise.
 - A fila de análise é limitada (`ANALYSIS_QUEUE_MAX`), descarta itens com mais de `ANALYSIS_MAX_AGE_SECONDS` e nunca atrasa o alerta imediato.
@@ -87,7 +88,7 @@ Se `ffmpeg` continuar vivo, outro cliente mantém o stream — feche a aba do Mi
 docker restart miloco   # recria a instância da câmera e zera o backlog residual
 ```
 
-O ciclo de resync automático (`CAPTURE_AGE_RESYNC_SECONDS`, espera `CAPTURE_AGE_RESYNC_WAIT_SECONDS`) faz o teardown/reconexão sozinho. Depois de reconectar, ele aguarda `CAPTURE_AGE_RESYNC_SETTLE_SECONDS` e usa a **menor** idade observada na janela como veredito — o backlog pode levar até ~1 min para drenar, e o veredito precoce reiniciava o stream sem necessidade. Se a idade continuar alta (instância da câmera), o serviço reinicia o container automaticamente (`MILOCO_AUTO_RESTART=true`, container em `MILOCO_CONTAINER`, no máximo uma vez a cada `MILOCO_RESTART_COOLDOWN_SECONDS`, via `sg docker` por a unit de usuário não herdar o grupo) e registra `Miloco reiniciado`. Desligue `MILOCO_AUTO_RESTART` para voltar ao procedimento manual; o restart do container também pode ser feito à mão quando o auto-restart falhar (permissão do docker, container com outro nome).
+O ciclo de resync automático faz o teardown/reconexão sozinho por dois gatilhos: idade imediata acima de `CAPTURE_AGE_RESYNC_SECONDS` ou violação sustentada acima de `CAPTURE_AGE_FAIL_SECONDS` por `CAPTURE_AGE_FAIL_PERSIST_SECONDS` (espera `CAPTURE_AGE_RESYNC_WAIT_SECONDS`). Depois de reconectar, ele aguarda `CAPTURE_AGE_RESYNC_SETTLE_SECONDS` e usa a **menor** idade observada na janela como veredito — o backlog pode levar até ~1 min para drenar, e o veredito precoce reiniciava o stream sem necessidade. Se a idade continuar alta (instância da câmera), o serviço reinicia o container automaticamente (`MILOCO_AUTO_RESTART=true`, container em `MILOCO_CONTAINER`, no máximo uma vez a cada `MILOCO_RESTART_COOLDOWN_SECONDS`, via `sg docker` por a unit de usuário não herdar o grupo) e registra `Miloco reiniciado`. Desligue `MILOCO_AUTO_RESTART` para voltar ao procedimento manual; o restart do container também pode ser feito à mão quando o auto-restart falhar (permissão do docker, container com outro nome).
 
 **Checagem rotineira do buffer:**
 
@@ -151,10 +152,22 @@ Cada entrada abre uma sessão; a saída encerra apenas a sessão compatível pel
 
 O relatório das 22h consolida os dados por SQL e envia ao LLM uma projeção limitada por `REPORT_LLM_MAX_CHARS` (passagens rotineiras agregadas; alertas, acessos e sessões preservados). Se a resposta do LLM estiver truncada, incompleta ou indisponível, o sistema usa um **fallback determinístico** com as quatro seções obrigatórias.
 
+Cada tentativa de geração/entrega — agendada ou pela CLI — fica registrada na tabela `report_deliveries` do banco: data do relatório, estado (`delivered`, `generated_not_sent`, `delivery_failed`, `generation_failed`), instantes e canal da confirmação. A última tentativa vence; `delivered` só é gravado após confirmação do canal. Quando o relatório agendado falha na geração ou na entrega, o sistema tenta enviar um aviso de falha pelo canal configurado (best-effort); mesmo que o aviso não passe, a falha permanece registrada e logada.
+
+Na subida do daemon, um job de **catch-up** verifica os relatórios esperados ainda não entregues — o de ontem e o de hoje, se o horário local já passou das 22h — e os gera e envia. A verificação é idempotente pelo registro: data com `delivered` nunca é reenviada; falha na recuperação fica registrada sem marcar entrega. O catch-up cobre no máximo essas duas datas (anti-spam); lacunas mais antigas são regeneradas deliberadamente pela CLI com `--date`.
+
 Saída da CLI `--generate-report-now`:
 
 - `0` — relatório gerado (e enviado, se solicitado e o canal confirmou).
 - `1` — falha na geração ou no envio solicitado.
+
+Backfill de datas perdidas (relatórios que não foram gerados/entregues):
+
+```bash
+.venv/bin/python main.py --generate-report-now --date 2026-11-13 --no-send
+```
+
+`--date` aceita apenas datas passadas: a janela consolidada termina às 22h locais da data e o arquivo é nomeado com ela; `--no-send` gera sem enviar ao canal (estado `generated_not_sent` no registro). Para o dia corrente, use `--generate-report-now` sem `--date`. **Ressalva:** eventos e snapshots têm retenção de 7 dias (`SNAPSHOT_RETENTION_DAYS`) — o backfill só reconstrói o que ainda está persistido; rode antes de a data sair da retenção.
 
 ## Arquitetura
 

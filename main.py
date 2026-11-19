@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timedelta
 import logging
 import sys
 import time
@@ -79,26 +80,36 @@ def detect_test(seconds: int) -> int:
     return 0
 
 
-def generate_report_now(send: bool = True) -> int:
+def generate_report_now(send: bool = True, now: datetime | None = None) -> int:
     from db.store import Store
-    from notifier import send as notify
+    from notifier import CHANNEL, send as notify
     from report.daily_report import generate_report
 
+    store = None
     try:
         settings.ensure_dirs()
         store = Store()
-        path = generate_report(store)
+        path = generate_report(store, now=now)
     except Exception as err:  # pylint: disable=broad-exception-caught
         log.error("geração do relatório falhou: %s", err)
+        date = (now or datetime.now().astimezone()).strftime("%Y-%m-%d")
+        if store is not None:
+            store.record_report_attempt(date, "generation_failed", error=str(err))
         return 1
+    date = path.stem.removeprefix("relatorio_")
     text = path.read_text(encoding="utf-8")
     log.info("Relatório: %s (%d chars)", path, len(text))
-    if send:
-        ok = notify(text)
-        log.info("Envio: %s", "ok" if ok else "FALHOU (veja logs do notifier)")
-        if not ok:
-            return 1
-    return 0
+    if not send:
+        store.record_report_attempt(date, "generated_not_sent", path=str(path))
+        return 0
+    ok = notify(text)
+    log.info("Envio: %s", "ok" if ok else "FALHOU (veja logs do notifier)")
+    if ok:
+        store.record_report_attempt(date, "delivered", path=str(path), channel=CHANNEL)
+    else:
+        store.record_report_attempt(date, "delivery_failed", path=str(path),
+                                    error="canal recusou o envio")
+    return 0 if ok else 1
 
 
 def identify_person(event_id: int, name: str) -> int:
@@ -148,20 +159,86 @@ def list_people() -> int:
     return 0
 
 
-def run_scheduled_report(store) -> None:
-    """Gera e envia o relatório agendado, registrando a entrega real."""
+def _notify_report_failure(detail: str) -> None:
+    """Aviso best-effort no canal do usuário; nunca mascara a falha original."""
     from notifier import send as notify
-    from report.daily_report import generate_report
 
     try:
+        ok = notify(f"⚠️ casa-monitor: o relatório diário falhou ({detail}). "
+                    "Veja journalctl --user -u casa-monitor.")
+        if not ok:
+            log.error("aviso de falha do relatório não foi entregue pelo canal")
+    except Exception:  # pylint: disable=broad-exception-caught
+        log.exception("aviso de falha do relatório também falhou")
+
+
+def run_scheduled_report(store) -> None:
+    """Gera e envia o relatório agendado, registrando a entrega real."""
+    from notifier import CHANNEL, send as notify
+    from report.daily_report import generate_report
+
+    date = datetime.now().astimezone().strftime("%Y-%m-%d")
+    try:
         path = generate_report(store)
-        ok = notify(path.read_text(encoding="utf-8"))
-        if ok:
-            log.info("relatório 22h enviado: %s", path)
-        else:
-            log.error("relatório 22h gerado mas a ENTREGA FALHOU: %s", path)
     except Exception as err:  # pylint: disable=broad-exception-caught
         log.error("relatório 22h falhou: %s", err)
+        if store is not None:
+            store.record_report_attempt(date, "generation_failed", error=str(err))
+        _notify_report_failure(f"geração: {err}")
+        return
+    date = path.stem.removeprefix("relatorio_")
+    try:
+        ok = notify(path.read_text(encoding="utf-8"))
+        error = None
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        log.error("relatório 22h falhou: %s", err)
+        ok, error = False, str(err)
+    if ok:
+        if store is not None:
+            store.record_report_attempt(date, "delivered", path=str(path), channel=CHANNEL)
+        log.info("relatório 22h enviado: %s", path)
+    else:
+        if store is not None:
+            store.record_report_attempt(date, "delivery_failed", path=str(path),
+                                        error=error or "canal recusou o envio")
+        log.error("relatório 22h gerado mas a ENTREGA FALHOU: %s", path)
+        _notify_report_failure(f"entrega: {error or 'canal recusou o envio'}")
+
+
+def _catch_up_reports(store, now: datetime | None = None) -> None:
+    """Recupera relatórios esperados não entregues: ontem e hoje (se já passou das 22h)."""
+    from notifier import CHANNEL, send as notify
+    from report.daily_report import generate_report
+
+    now = now or datetime.now().astimezone()
+    expected = [(now - timedelta(days=1)).date()]
+    if now.hour >= 22:
+        expected.append(now.date())
+    for day in expected:
+        date = day.isoformat()
+        rec = store.report_delivery(date)
+        if rec is not None and rec["status"] == "delivered":
+            continue
+        ref = datetime(day.year, day.month, day.day, 22, 0, tzinfo=now.tzinfo)
+        try:
+            path = generate_report(store, now=ref)
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            log.error("catch-up do relatório %s falhou: %s", date, err)
+            store.record_report_attempt(date, "generation_failed", error=str(err))
+            continue
+        try:
+            ok = notify(path.read_text(encoding="utf-8"))
+            error = None
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            log.error("catch-up do relatório %s falhou: %s", date, err)
+            ok, error = False, str(err)
+        if ok:
+            store.record_report_attempt(date, "delivered", path=str(path), channel=CHANNEL)
+            log.info("catch-up: relatório %s enviado: %s", date, path)
+        else:
+            store.record_report_attempt(date, "delivery_failed", path=str(path),
+                                        error=error or "canal recusou o envio")
+            log.error("catch-up: relatório %s gerado mas a ENTREGA FALHOU", date)
 
 
 def run_daemon() -> int:
@@ -179,8 +256,11 @@ def run_daemon() -> int:
 
         scheduler.add_job(daily_report, "cron", hour=22, minute=0, id="relatorio_22h")
         scheduler.add_job(pipe.maintenance, "cron", hour=23, minute=0, id="manutencao")
+        scheduler.add_job(lambda: _catch_up_reports(pipe.store), "date",
+                          run_date=datetime.now().astimezone() + timedelta(seconds=5),
+                          id="catch_up_relatorios")
         scheduler.start()
-        log.info("agendador ativo: relatório 22h00 + manutenção 23h00 (America/Sao_Paulo)")
+        log.info("agendador ativo: relatório 22h00 + manutenção 23h00 + catch-up na subida (America/Sao_Paulo)")
         await pipe.run()
 
     asyncio.run(_main())
@@ -195,6 +275,8 @@ def main() -> int:
     parser.add_argument("--save-every", type=int, default=25, help="salva 1 JPEG a cada N frames (0=não salva)")
     parser.add_argument("--generate-report-now", action="store_true", help="gera e envia o relatório agora")
     parser.add_argument("--no-send", action="store_true", help="com --generate-report-now: só gera, não envia")
+    parser.add_argument("--date", metavar="YYYY-MM-DD",
+                        help="com --generate-report-now: relatório de data passada (janela até 22h da data)")
     parser.add_argument("--identify-person", nargs=2, metavar=("EVENTO_ID", "NOME"),
                         help="registra a identidade da pessoa de um evento")
     parser.add_argument("--list-people", action="store_true", help="lista pessoas registradas")
@@ -205,8 +287,23 @@ def main() -> int:
         return asyncio.run(capture_test(args.seconds, args.save_every))
     if args.detect_test:
         return detect_test(args.seconds)
+    if args.date and not args.generate_report_now:
+        parser.error("--date requer --generate-report-now")
     if args.generate_report_now:
-        return generate_report_now(send=not args.no_send)
+        now = None
+        if args.date:
+            try:
+                day = datetime.strptime(args.date, "%Y-%m-%d").date()
+            except ValueError:
+                log.error("--date inválida: %s (use YYYY-MM-DD)", args.date)
+                return 1
+            if day >= datetime.now().astimezone().date():
+                log.error("--date deve ser data passada: %s (para hoje, use --generate-report-now sem --date)",
+                          args.date)
+                return 1
+            local_tz = datetime.now().astimezone().tzinfo
+            now = datetime(day.year, day.month, day.day, 22, 0, tzinfo=local_tz)
+        return generate_report_now(send=not args.no_send, now=now)
     if args.identify_person:
         return identify_person(int(args.identify_person[0]), args.identify_person[1])
     if args.list_people:

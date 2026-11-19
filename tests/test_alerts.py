@@ -16,6 +16,8 @@ def _pipe(store):
     p.limits = PipelineLimits()
     p._alert_state = {}
     p._alert_last = {}
+    p._alert_last_any = -1000.0  # sentinela "nunca entregue" p/ relógio fake iniciando em 0
+    p._alert_burst = {}
     p._last_alert_latency_ms = None
     p.ALERT_STATE_MAX = 4096
     p.ALERT_TYPES = {"aproximacao_portao", "alerta_suspeito", "acesso_casa"}
@@ -40,17 +42,17 @@ def test_debounce_uses_last_successful_send(store, monkeypatch):
     clock["t"] = 0.0
     _run(p._send_alert_now(1, "alerta_suspeito", imgs))   # envia
     clock["t"] = 5.0
-    _run(p._send_alert_now(2, "alerta_suspeito", imgs))   # suprime
+    _run(p._send_alert_now(2, "alerta_suspeito", imgs))   # suprime (janela global)
     clock["t"] = 9.0
-    _run(p._send_alert_now(3, "alerta_suspeito", imgs))   # suprime
-    clock["t"] = 11.0
-    _run(p._send_alert_now(4, "alerta_suspeito", imgs))   # envia (cooldown do 1o)
+    _run(p._send_alert_now(3, "alerta_suspeito", imgs))   # suprime (janela global)
+    clock["t"] = 91.0
+    _run(p._send_alert_now(4, "alerta_suspeito", imgs))   # envia (cooldown 10s e janela 90s vencidos)
 
     assert len(sent) == 2
-    assert p._alert_last["alerta_suspeito"] == 11.0  # suprimidos não zeram o relógio
+    assert p._alert_last["alerta_suspeito"] == 91.0  # suprimidos não zeram o relógio
 
 
-def test_alert_types_have_independent_cooldown(store, monkeypatch):
+def test_multitype_burst_suppressed_until_global_window_ends(store, monkeypatch):
     p = _pipe(store)
     monkeypatch.setattr(pl, "ALERT_COOLDOWN", {"alerta_suspeito": 60, "aproximacao_portao": 60})
     sent = []
@@ -59,11 +61,17 @@ def test_alert_types_have_independent_cooldown(store, monkeypatch):
     monkeypatch.setattr(pl.time, "monotonic", lambda: clock["t"])
     imgs = EventImages(None, None)
 
-    _run(p._send_alert_now(1, "alerta_suspeito", imgs))
+    _run(p._send_alert_now(1, "alerta_suspeito", imgs))      # envia
     clock["t"] = 1.0
-    _run(p._send_alert_now(2, "aproximacao_portao", imgs))
+    _run(p._send_alert_now(2, "aproximacao_portao", imgs))   # suprime: janela global
 
+    assert len(sent) == 1
+    assert "aproximacao_portao" not in p._alert_last  # relógio do tipo intacto
+
+    clock["t"] = 91.0
+    _run(p._send_alert_now(3, "aproximacao_portao", imgs))   # janela vencida; tipo nunca enviado
     assert len(sent) == 2
+    assert p._alert_last["aproximacao_portao"] == 91.0
 
 
 def test_failure_does_not_advance_cooldown(store, monkeypatch):

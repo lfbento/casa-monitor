@@ -96,6 +96,8 @@ class PipelineLimits:
     # ---- frescor da captura (OSD vs chegada) ----
     capture_age_warn_s: float = field(default_factory=lambda: _positive_float("CAPTURE_AGE_WARN_SECONDS", 30.0))
     capture_age_fail_s: float = field(default_factory=lambda: _positive_float("CAPTURE_AGE_FAIL_SECONDS", 60.0))
+    capture_age_fail_persist_s: float = field(
+        default_factory=lambda: _positive_float("CAPTURE_AGE_FAIL_PERSIST_SECONDS", 120.0))
     capture_age_ocr_interval_s: float = field(
         default_factory=lambda: _positive_float("CAPTURE_AGE_OCR_INTERVAL_SECONDS", 30.0))
     capture_age_resync_s: float = field(

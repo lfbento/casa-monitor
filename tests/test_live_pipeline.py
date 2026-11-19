@@ -57,6 +57,7 @@ def _bare_pipeline() -> pl.MonitorPipeline:
     p._last_container_restart = 0.0
     p._resync_check_deadline = None
     p._resync_min_age = None
+    p._fail_since = None
     p._cycle_wait_ms = deque(maxlen=10)
     p._cycle_infer_ms = deque(maxlen=10)
     p._cycle_step_ms = deque(maxlen=10)
@@ -396,3 +397,85 @@ def test_resync_settle_window_judges_blocked_when_never_fresh() -> None:
     result = p._note_resync_age(470.0, now=61.0)
     assert result is not None
     assert result[0] != "recuperado"
+
+
+def test_sustained_fail_plateau_requests_resync(monkeypatch) -> None:
+    p = _bare_pipeline()
+    p.limits = PipelineLimits(capture_age_fail_s=60.0, capture_age_resync_s=300.0,
+                              capture_age_fail_persist_s=120.0)
+    clock = [1000.0]
+    monkeypatch.setattr(pl.time, "monotonic", lambda: clock[0])
+
+    assert p._maybe_request_resync(182.0) is False  # marca o início da violação
+    clock[0] = 1060.0
+    assert p._maybe_request_resync(182.0) is False  # 60s < 120s de persistência
+    clock[0] = 1121.0
+    assert p._maybe_request_resync(182.0) is True  # platô sustentado dispara
+    assert p._resync_requested is True
+    assert p._resync_before == 182.0
+
+
+def test_transient_spike_does_not_request_resync(monkeypatch) -> None:
+    p = _bare_pipeline()
+    p.limits = PipelineLimits(capture_age_fail_s=60.0, capture_age_resync_s=300.0,
+                              capture_age_fail_persist_s=120.0)
+    clock = [1000.0]
+    monkeypatch.setattr(pl.time, "monotonic", lambda: clock[0])
+
+    assert p._maybe_request_resync(90.0) is False
+    clock[0] = 1050.0
+    assert p._maybe_request_resync(20.0) is False  # recuperação observada limpa
+    assert p._fail_since is None
+    clock[0] = 1200.0
+    assert p._maybe_request_resync(90.0) is False  # nova violação, persistência zera
+    clock[0] = 1260.0
+    assert p._maybe_request_resync(90.0) is False  # 60s < 120s
+    assert p._resync_requested is False
+
+
+def test_unknown_age_alone_never_requests_resync(monkeypatch) -> None:
+    p = _bare_pipeline()
+    p.limits = PipelineLimits(capture_age_fail_persist_s=120.0)
+    clock = [1000.0]
+    monkeypatch.setattr(pl.time, "monotonic", lambda: clock[0])
+
+    assert p._maybe_request_resync(None) is False
+    assert p._fail_since is None
+    clock[0] = 5000.0
+    assert p._maybe_request_resync(None) is False  # ausência de evidência não dispara
+
+    # violação observada antes da lacuna: a persistência continua contando
+    clock[0] = 6000.0
+    assert p._maybe_request_resync(182.0) is False
+    clock[0] = 6060.0
+    assert p._maybe_request_resync(None) is False  # desconhecida não marca nem limpa
+    assert p._fail_since == 6000.0
+    clock[0] = 6121.0
+    assert p._maybe_request_resync(182.0) is True
+
+
+def test_sustained_trigger_shares_cooldown_with_immediate(monkeypatch) -> None:
+    p = _bare_pipeline()
+    p.limits = PipelineLimits(capture_age_fail_s=60.0, capture_age_resync_s=300.0,
+                              capture_age_fail_persist_s=120.0)
+    clock = [1000.0]
+    monkeypatch.setattr(pl.time, "monotonic", lambda: clock[0])
+
+    assert p._maybe_request_resync(182.0) is False  # marca o início da violação
+    clock[0] = 1121.0
+    assert p._maybe_request_resync(182.0) is True
+    p._resync_requested = False
+    p._fail_since = None  # como após _prepare_resync
+    clock[0] = 1200.0
+    assert p._maybe_request_resync(400.0) is False  # cooldown compartilhado (79s < 300s)
+    clock[0] = 1422.0
+    assert p._maybe_request_resync(400.0) is True  # cooldown completo
+
+
+def test_prepare_resync_clears_sustained_violation() -> None:
+    p = _bare_pipeline()
+    p._fail_since = 123.0
+
+    p._prepare_resync()
+
+    assert p._fail_since is None

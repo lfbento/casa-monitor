@@ -49,6 +49,7 @@ def test_invalid_or_negative_values_fall_back(monkeypatch: pytest.MonkeyPatch) -
 FRESHNESS_ENV = [
     "CAPTURE_AGE_WARN_SECONDS",
     "CAPTURE_AGE_FAIL_SECONDS",
+    "CAPTURE_AGE_FAIL_PERSIST_SECONDS",
     "CAPTURE_AGE_OCR_INTERVAL_SECONDS",
     "CAPTURE_AGE_RESYNC_SECONDS",
     "CAPTURE_AGE_RESYNC_WAIT_SECONDS",
@@ -70,6 +71,7 @@ def test_freshness_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert limits.capture_age_warn_s == 30.0
     assert limits.capture_age_fail_s == 60.0
+    assert limits.capture_age_fail_persist_s == 120.0
     assert limits.capture_age_ocr_interval_s == 30.0
     assert limits.capture_age_resync_s == 300.0
     assert limits.capture_age_resync_wait_s == 10.0
@@ -88,6 +90,7 @@ def test_freshness_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_freshness_invalid_values_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CAPTURE_AGE_WARN_SECONDS", "abc")
     monkeypatch.setenv("CAPTURE_AGE_FAIL_SECONDS", "0")
+    monkeypatch.setenv("CAPTURE_AGE_FAIL_PERSIST_SECONDS", "abc")
     monkeypatch.setenv("TRACK_MIN_HITS", "-2")
     monkeypatch.setenv("PASSAGE_MIN_PATH_PX", "")
 
@@ -95,6 +98,7 @@ def test_freshness_invalid_values_fall_back(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert limits.capture_age_warn_s == 30.0
     assert limits.capture_age_fail_s == 60.0
+    assert limits.capture_age_fail_persist_s == 120.0
     assert limits.track_min_hits == 3
     assert limits.passage_min_path_px == 40
     assert limits.miloco_auto_restart is True

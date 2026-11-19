@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 DB_PATH = DATA_DIR / "monitoring.db"
 
+REPORT_STATUSES = {"delivered", "generated_not_sent", "delivery_failed", "generation_failed"}
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,
@@ -54,6 +56,15 @@ CREATE TABLE IF NOT EXISTS known_people (
   source_event_id INTEGER,
   created_at TEXT NOT NULL,
   signature_source TEXT NOT NULL DEFAULT 'person_crop'
+);
+CREATE TABLE IF NOT EXISTS report_deliveries (
+  report_date TEXT PRIMARY KEY,
+  generated_at TEXT,
+  delivered_at TEXT,
+  channel TEXT,
+  status TEXT NOT NULL,
+  path TEXT,
+  error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp_start);
 CREATE INDEX IF NOT EXISTS idx_sessions_entry ON house_sessions(entry_time);
@@ -273,6 +284,38 @@ class Store:
     def set_event_person_label(self, event_id: int, label: str) -> None:
         self._conn.execute("UPDATE events SET person_label=? WHERE id=?", (label, event_id))
         self._conn.commit()
+
+    # ---------- entrega de relatórios ----------
+    def record_report_attempt(self, report_date: str, status: str,
+                              path: Optional[str] = None,
+                              channel: Optional[str] = None,
+                              error: Optional[str] = None) -> None:
+        """Upsert por data: a última tentativa vence; entrega só com confirmação."""
+        assert status in REPORT_STATUSES, f"status inválido: {status}"
+        now = _now_iso()
+        generated_at = None if status == "generation_failed" else now
+        delivered_at = now if status == "delivered" else None
+        channel = channel if status == "delivered" else None
+        self._conn.execute(
+            "INSERT INTO report_deliveries (report_date, generated_at, delivered_at,"
+            " channel, status, path, error) VALUES (?,?,?,?,?,?,?)"
+            " ON CONFLICT(report_date) DO UPDATE SET"
+            " generated_at=excluded.generated_at, delivered_at=excluded.delivered_at,"
+            " channel=excluded.channel, status=excluded.status, path=excluded.path,"
+            " error=excluded.error",
+            (report_date, generated_at, delivered_at, channel, status, path, error))
+        self._conn.commit()
+
+    def report_delivery(self, report_date: str) -> Optional[dict]:
+        """Estado da última tentativa de entrega do relatório daquela data."""
+        cur = self._conn.execute(
+            "SELECT report_date, generated_at, delivered_at, channel, status, path, error"
+            " FROM report_deliveries WHERE report_date=?", (report_date,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        cols = [c[0] for c in cur.description]
+        return dict(zip(cols, row))
 
     # ---------- manutenção ----------
     def purge_older_than(self, days: int) -> int:

@@ -68,6 +68,9 @@ def test_legacy_database_is_migrated_without_losing_records(tmp_path: Path) -> N
         assert person["signature_source"] == "full_frame"
         assert migrated._conn.execute("SELECT COUNT(*) FROM house_sessions").fetchone()[0] == 1
         assert migrated._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        tables = {r[0] for r in migrated._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "report_deliveries" in tables
 
         legacy = migrated.event_by_id(1)
         assert legacy is not None

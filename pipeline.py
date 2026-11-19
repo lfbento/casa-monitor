@@ -111,6 +111,7 @@ class MonitorPipeline:
         self._last_container_restart = 0.0
         self._resync_check_deadline: Optional[float] = None
         self._resync_min_age: Optional[float] = None
+        self._fail_since: Optional[float] = None  # início da violação sustentada de frescor
         # ---- instrumentação do ciclo (perfil de throughput) ----
         self._cycle_wait_ms: deque = deque(maxlen=600)
         self._cycle_infer_ms: deque = deque(maxlen=600)
@@ -577,18 +578,35 @@ class MonitorPipeline:
         return False, False
 
     def _maybe_request_resync(self, capture_age: Optional[float]) -> bool:
-        """Pede reconexão quando o conteúdo está velho além do limite (com cooldown)."""
-        if capture_age is None or capture_age <= self.limits.capture_age_resync_s:
-            return False
+        """Pede reconexão por idade imediata ou violação sustentada (com cooldown)."""
         now = time.monotonic()
+        if capture_age is not None:
+            if capture_age > self.limits.capture_age_fail_s:
+                if self._fail_since is None:
+                    self._fail_since = now
+            else:
+                self._fail_since = None
+        immediate = (capture_age is not None
+                     and capture_age > self.limits.capture_age_resync_s)
+        sustained = (capture_age is not None
+                     and capture_age > self.limits.capture_age_fail_s
+                     and self._fail_since is not None
+                     and now - self._fail_since >= self.limits.capture_age_fail_persist_s)
+        if not (immediate or sustained):
+            return False
         if now - self._last_resync_attempt < self.limits.capture_age_resync_s:
             return False
         self._last_resync_attempt = now
         self._resync_before = capture_age
         self._resync_requested = True
-        logger.warning(
-            "resync solicitado: idade de captura %.0fs > %.0fs — reconectando o stream",
-            capture_age, self.limits.capture_age_resync_s)
+        if immediate:
+            logger.warning(
+                "resync solicitado: idade de captura %.0fs > %.0fs — reconectando o stream",
+                capture_age, self.limits.capture_age_resync_s)
+        else:
+            logger.warning(
+                "resync solicitado: violação sustentada — idade %.0fs > %.0fs por %.0fs",
+                capture_age, self.limits.capture_age_fail_s, now - self._fail_since)
         return True
 
     def _prepare_resync(self) -> None:
@@ -599,6 +617,7 @@ class MonitorPipeline:
         self._max_capture_age_s = None
         self._last_captured_at = None
         self.osd.reset()
+        self._fail_since = None
 
     def _restart_command(self) -> list[str]:
         import shlex
@@ -640,6 +659,7 @@ class MonitorPipeline:
         logger.warning("Miloco reiniciado; aguardando reconexão do stream")
         self.osd.reset()
         self._resync_before = None
+        self._fail_since = None
         return True
 
     def _note_resync_age(self, age: Optional[float],
@@ -842,10 +862,10 @@ class MonitorPipeline:
         watchdog = asyncio.create_task(self._queue_watchdog())
         logger.info(
             "pipeline rodando (detecção a %d FPS) | frame_age=%.1fs | fila_análise=%d"
-            " | frescor: aviso=%.0fs falha=%.0fs resync=%.0fs",
+            " | frescor: aviso=%.0fs falha=%.0fs persist=%.0fs resync=%.0fs",
             self.detect_cfg.fps, self.limits.max_frame_age_s, self.limits.analysis_queue_max,
             self.limits.capture_age_warn_s, self.limits.capture_age_fail_s,
-            self.limits.capture_age_resync_s)
+            self.limits.capture_age_fail_persist_s, self.limits.capture_age_resync_s)
         t0 = time.monotonic()
         try:
             while True:
