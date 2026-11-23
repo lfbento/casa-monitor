@@ -30,7 +30,8 @@ from zones.roi import Zones
 logger = logging.getLogger(__name__)
 
 VLM_MAX_PER_HOUR = 40
-ALERT_COOLDOWN = {"acesso_casa": 30, "aproximacao_portao": 60, "alerta_suspeito": 120}
+ALERT_COOLDOWN = {"acesso_casa": 120, "aproximacao_portao": 120, "alerta_suspeito": 180}
+ALERT_GLOBAL_QUIET_S = 90  # silêncio entre QUALQUER alerta — rajadas multitype viram 1
 # classes que justificam análise semântica (vento/vegetação não têm classe)
 ANALYSIS_CLASSES = {"person"} | VEHICLE_CLASSES | ANIMAL_CLASSES
 
@@ -80,6 +81,8 @@ class MonitorPipeline:
         # debounce de alerta: rajadas do mesmo tipo (rastro piscando na linha)
         # viram UM alerta — spam satura o Telegram e atrasa a entrega de todos
         self._alert_last: dict = {}
+        self._alert_burst: dict = {}  # eventos suprimidos desde o último alerta enviado
+        self._alert_last_any: float = 0.0  # janela GLOBAL: rajadas de tipos diferentes (motoboy = 4 tipos) viram 1 alerta
         self._vlm_task = None
         self._gait_seq: dict = {}          # projeto marcha: track -> frames salvos
         self._gait_last_save = 0.0
@@ -253,6 +256,33 @@ class MonitorPipeline:
         days, hours = divmod(hours, 24)
         return f"{days}d{hours:02d}h"
 
+    def _track_frames(self, ev: dict, fallback) -> list:
+        """Todos os frames do track (dumper de marcha) + o crop de fallback.
+
+        Identidade multi-frame: o frame do alerta costuma ser o pior (escuro,
+        de costas); os vizinhos do track podem ter o rosto bom."""
+        import re as _re
+        from pathlib import Path as _P
+        meta = str(ev.get("meta") or "")
+        m = _re.search(r'"track":\s*(\d+)', meta)
+        day = str(ev.get("timestamp_start") or "")[:10]
+        frames: list = []
+        if m and day:
+            frames = [str(p) for p in
+                      sorted((_P("data/gait_sequences") / day).glob(f"t{m.group(1)}_*.jpg"))]
+        if fallback:
+            frames.append(str(fallback))
+        return frames
+
+    def _unknown_label(self, ev: dict) -> str:
+        """Não-identificado com pista de contexto: quem SAI de dentro de casa
+        quase sempre é residente (a câmera vê a porta da casa). Entrada externa
+        continua 'desconhecida' — é o caso que importa pra segurança."""
+        meta = str(ev.get("meta") or "").lower()
+        if '"direcao": "exit"' in meta or "saída" in meta:
+            return "não identificado — saiu de dentro de casa (provável residente)"
+        return "pessoa desconhecida"
+
     def _alert_caption(self, event_id: int, event_type: str, ev: dict,
                        quem: str, analise: Optional[str] = None) -> str:
         if event_type == "aproximacao_portao":
@@ -299,8 +329,17 @@ class MonitorPipeline:
         cd = ALERT_COOLDOWN
         now = time.monotonic()
         last = self._alert_last.get(event_type)
+        # janela global: rajadas de tipos diferentes (entrega = pessoa+veículo+
+        # acesso+embarque) também viram UM alerta
+        if now - self._alert_last_any < ALERT_GLOBAL_QUIET_S:
+            self._set_alert_state(event_id, "suppressed")
+            self._alert_burst[event_type] = self._alert_burst.get(event_type, 0) + 1
+            logger.info("alerta #%d suprimido (janela global de %ss para %s)",
+                        event_id, ALERT_GLOBAL_QUIET_S, event_type)
+            return
         if last is not None and now - last < cd.get(event_type, 30):
             self._set_alert_state(event_id, "suppressed")
+            self._alert_burst[event_type] = self._alert_burst.get(event_type, 0) + 1
             logger.info("alerta #%d suprimido (debounce de %ss para %s)",
                         event_id, cd.get(event_type, 30), event_type)
             return
@@ -308,18 +347,27 @@ class MonitorPipeline:
         ev = self.store.event_by_id(event_id) or {}
         try:
             from events.identity import identify
-            m = await asyncio.to_thread(identify, imgs.person_crop,
+            m = await asyncio.to_thread(identify,
+                                        self._track_frames(ev, imgs.person_crop),
                                         self.store.known_people())
             if m.matched:
                 quem = f"{m.name} (conhecido, {m.score:.0%})"
                 self.store.set_event_person_label(event_id, m.name)
             elif m.status == "uncertain":
-                quem = "pessoa incerta (correspondência ambígua)"
+                if m.score >= 0.90 and m.name:
+                    # sugestão honesta: histograma forte, mas sem rosto não se afirma
+                    quem = (f"provável {m.name} (aparência {m.score:.0%} — "
+                            f"sem rosto; confirme)")
+                else:
+                    quem = "pessoa incerta (correspondência ambígua)"
             else:
-                quem = "pessoa desconhecida"
+                quem = self._unknown_label(ev)
         except Exception:  # pylint: disable=broad-exception-caught
-            quem = "pessoa desconhecida"
+            quem = self._unknown_label(ev)
         caption = self._alert_caption(event_id, event_type, ev, quem)
+        burst = self._alert_burst.pop(event_type, 0)
+        if burst:
+            caption += f"\n\n(+{burst} eventos similares desde o último alerta — suprimidos)"
         if imgs.context:
             ok = await asyncio.to_thread(send_photo, str(imgs.context), caption)
         else:
@@ -328,6 +376,7 @@ class MonitorPipeline:
         if ok:
             self._set_alert_state(event_id, "sent")
             self._alert_last[event_type] = now
+            self._alert_last_any = now
             latency = self._alert_latency_ms(ev.get("observed_at") or ev.get("timestamp_start"))
             self._last_alert_latency_ms = latency
             if latency is not None and latency > self.limits.alert_max_latency_s * 1000:
@@ -483,17 +532,23 @@ class MonitorPipeline:
         # identidade: parecia com alguém conhecido? (recorte da pessoa)
         try:
             from events.identity import identify
-            m = await asyncio.to_thread(identify, crop_path,
+            m = await asyncio.to_thread(identify,
+                                        self._track_frames(ev, crop_path),
                                         self.store.known_people())
             if m.matched:
                 quem = f"{m.name} (conhecido, {m.score:.0%})"
                 self.store.set_event_person_label(event_id, m.name)
             elif m.status == "uncertain":
-                quem = "pessoa incerta (correspondência ambígua)"
+                if m.score >= 0.90 and m.name:
+                    # sugestão honesta: histograma forte, mas sem rosto não se afirma
+                    quem = (f"provável {m.name} (aparência {m.score:.0%} — "
+                            f"sem rosto; confirme)")
+                else:
+                    quem = "pessoa incerta (correspondência ambígua)"
             else:
-                quem = "pessoa desconhecida"
+                quem = self._unknown_label(ev)
         except Exception:  # pylint: disable=broad-exception-caught
-            quem = "pessoa desconhecida"
+            quem = self._unknown_label(ev)
 
         state = self._alert_state.get(event_id)
         if event_type in self.ALERT_TYPES and state in (None, "failed"):
@@ -770,6 +825,8 @@ class MonitorPipeline:
                 continue
             self._cycle_wait_ms.append((now - last_end) * 1000)
             run_detect, sanity = self._detect_decision(env, now)
+            if not run_detect and now < getattr(self, "_person_boost_until", 0.0):
+                run_detect = True   # marcha: pessoa na cena -> máxima cadência
             if not run_detect:
                 wait = interval - (now - self._last_detect_ts)
                 if wait > 0:
@@ -786,23 +843,25 @@ class MonitorPipeline:
             self._cycle_infer_ms.append((time.monotonic() - t_infer) * 1000)
             for d in dets:
                 if d.cls_name == "person":
+                    self._person_boost_until = now + 2.0
                     logger.info("debug-person: track=%s center=(%.0f,%.0f) zone=%s",
                                 d.track_id, d.center[0], d.center[1],
                                 self.engine.zones.zone_at(*d.center))
             # Projeto marcha: grava a SEQUÊNCIA de frames por track de pessoa
             # (1 track = 1 cruzamento; junta-se às identidades pelos eventos
-            # "track<id>"). Máx 24 frames por track, ~3 frames/s.
-            if now - self._gait_last_save >= 0.35:
+            # "track<id>"). Máx 40 frames por track, ~5 frames/s (Fase 2
+            # mostrou que 2-7 frames não medem marcha — precisamos de 8-20).
+            if now - self._gait_last_save >= 0.2:
                 self._gait_last_save = now
                 for d in dets:
                     if d.cls_name != "person" or not d.track_id:
                         continue
                     n = self._gait_seq.get(d.track_id, 0)
-                    if n >= 24:
+                    if n >= 40:
                         continue
                     crop = env.frame.image[int(d.y1):int(d.y2),
                                            int(d.x1):int(d.x2)]
-                    if crop.size < 4000:
+                    if crop.size < 2500:
                         continue
                     import cv2
                     from pathlib import Path as _P

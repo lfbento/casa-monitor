@@ -82,17 +82,28 @@ def match(hist: np.ndarray | None, known: list[dict],
 def identify(crop_path, known: list[dict]) -> MatchResult:
     """Identifica por ROsto primeiro (ArcFace local), histograma como reserva.
 
-    Rosto imune a roupa/luz/boné; o histograma HSV cobre quando não há
-    rosto visível (máscara, costas, ângulo). Nada sai da máquina.
+    Aceita UM caminho ou uma LISTA de frames do mesmo track (identidade
+    multi-frame: o frame do alerta é o pior de todos — escuro, de costas —
+    então tentamos todos, do maior/mais nítido ao menor). Rosto imune a
+    roupa; o histograma HSV cobre ausência de rosto. Nada sai da máquina.
     """
+    if isinstance(crop_path, (list, tuple)):
+        paths = [p for p in crop_path if p]
+    else:
+        paths = [crop_path] if crop_path else []
+    # maiores primeiro: crop maior = pessoa mais perto = rosto mais legível
+    paths.sort(key=lambda p: Path(p).stat().st_size if Path(p).exists() else 0,
+               reverse=True)
     try:
         from events.faceid import face_embed, match_face
-        mf = match_face(face_embed(crop_path), known)
-        if mf and mf["decisive"]:
-            return MatchResult(status="matched", name=mf["name"],
-                               person_id=mf["person_id"], score=mf["score"],
-                               second_score=mf["second"])
-        hist = crop_hist(crop_path)
+        mf = None
+        for p in paths[:10]:
+            mf = match_face(face_embed(p), known)
+            if mf and mf["decisive"]:
+                return MatchResult(status="matched", name=mf["name"],
+                                   person_id=mf["person_id"], score=mf["score"],
+                                   second_score=mf["second"])
+        hist = crop_hist(paths[0]) if paths else None
         m = match(hist, known)
         # histograma NUNCA afirma nome sozinho (já confundiu mãe/Patrícia):
         # rebaixa para 'uncertain' — só o rosto pode fechar 'matched'
@@ -107,7 +118,7 @@ def identify(crop_path, known: list[dict]) -> MatchResult:
         return m
     except Exception as err:  # pylint: disable=broad-exception-caught
         logger.warning("identify falhou (%s) — caindo no histograma", err)
-        return match(crop_hist(crop_path), known)
+        return match(crop_hist(paths[0]) if paths else None, known)
 
 
 def crop_hist(path: Path | str | None) -> np.ndarray | None:

@@ -83,12 +83,15 @@ def match_face(emb: np.ndarray | None, known: list[dict],
         if k.shape != emb.shape:
             continue
         s = float(np.dot(k, emb))
-        if s >= threshold:
-            scored.append((s, p["id"], p["name"]))
+        scored.append((s, p["id"], p["name"]))
     if not scored:
         return None
     scored.sort(reverse=True)
     best = scored[0]
-    second = scored[1][0] if len(scored) > 1 else 0.0
+    # margem REAL: segundo melhor de OUTRA pessoa (mesmo abaixo do limiar).
+    # O erro histórico: contar só quem passa do limiar fazia second=0.0 e
+    # qualquer score rasgado virava 'decisivo' (mãe do Bento → Bento, 0.468).
+    second = next((s for s, pid, _n in scored[1:] if pid != best[1]), 0.0)
     return {"person_id": best[1], "name": best[2], "score": best[0],
-            "second": second, "decisive": (best[0] - second) >= margin}
+            "second": second,
+            "decisive": best[0] >= threshold and (best[0] - second) >= margin}
