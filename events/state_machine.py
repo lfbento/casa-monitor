@@ -177,16 +177,23 @@ class EventEngine:
         observed = observed_override or self._observed_at or datetime.now().astimezone()
         latency_ms = max(0, int((datetime.now().astimezone() - observed).total_seconds() * 1000))
         area = 0.0
+        bbox = None
         if st.bboxes:
             x1, y1, x2, y2 = st.bboxes[-1]
             area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            bbox = [int(round(x1)), int(round(y1)),
+                    int(round(x2)), int(round(y2))]
         payload = dict(meta or {})
-        payload.setdefault("evidencia", {
+        evidencia = {
             "classe": st.cls_name,
             "area_px": int(round(area)),
             "conf": round(float(st.last_conf), 3),
             "track": st.track_id,
-        })
+        }
+        if bbox:
+            # pixel do pé (y2) → distância no alerta (calib/calib.json)
+            evidencia["bbox"] = bbox
+        payload.setdefault("evidencia", evidencia)
         ts_start = observed.isoformat(timespec="seconds")
         captured = self._captured_at if captured_override is _UNSET else captured_override
         captured_iso = captured.isoformat(timespec="seconds") if captured else None

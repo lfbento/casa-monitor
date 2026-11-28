@@ -274,6 +274,57 @@ class MonitorPipeline:
             frames.append(str(fallback))
         return frames
 
+    @staticmethod
+    def _botoes_identidade(event_id: int, sug: str | None) -> list:
+        """Teclado de identificação em 1 toque (A2UI-style: o 'é #NNNN?' virou botão)."""
+        linhas = []
+        if sug:
+            linhas.append([(f"⭐ {sug}", f"{event_id}|{sug}")])
+        linhas.append([("Luis Fernando (BENTO)", f"{event_id}|Luis Fernando (BENTO)"),
+                       ("Vizinha", f"{event_id}|Vizinha")])
+        linhas.append([("Desconhecido", f"{event_id}|desconhecido")])
+        return linhas
+
+    def _on_callback(self, cq: dict) -> None:
+        """Toque num botão do alerta: registra a identidade e confirma na msg."""
+        from notifier import answer_callback, confirm_callback_message
+
+        data = cq.get("data") or ""
+        if "|" not in data:
+            answer_callback(cq.get("id", ""), "ação desconhecida")
+            return
+        eid_raw, label = data.split("|", 1)
+        try:
+            eid = int(eid_raw)
+        except ValueError:
+            return answer_callback(cq.get("id", ""), "evento inválido")
+
+        if label == "desconhecido":
+            texto = "✅ confirmado: desconhecido"
+        else:
+            from pathlib import Path
+
+            from events.faceid import face_embed
+            from events.identity import crop_hist
+            ev = self.store.event_by_id(eid) or {}
+            crop_ref = ev.get("person_crop_path") or ev.get("snapshot_path")
+            if crop_ref and Path(crop_ref).exists():
+                hist = crop_hist(Path(crop_ref))
+                emb = face_embed(Path(crop_ref))
+                self.store.add_known_person(
+                    label, f"registro por botão (evento #{eid})", crop_ref,
+                    hist.tobytes() if hist is not None else b"",
+                    source_event_id=eid, signature_source="botao",
+                    face_emb=emb.tobytes() if emb is not None else None)
+            self.store.set_event_person_label(eid, label)
+            texto = f"✅ registrado: {label}"
+        answer_callback(cq.get("id", ""), texto)
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        if chat_id and msg.get("message_id"):
+            cap = (msg.get("caption") or "") + f"\n\n{texto}"
+            confirm_callback_message(chat_id, msg["message_id"], cap)
+
     def _unknown_label(self, ev: dict) -> str:
         """Não-identificado com pista de contexto: quem SAI de dentro de casa
         quase sempre é residente (a câmera vê a porta da casa). Entrada externa
@@ -308,11 +359,29 @@ class MonitorPipeline:
         processamento = ("—" if latency_ms is None else f"{latency_ms}ms")
         if latency_ms is not None and latency_ms > self.limits.alert_max_latency_s * 1000:
             processamento += f" ⚠️ acima do limite de {self.limits.alert_max_latency_s:.0f}s"
+        # distância + altura calibradas (distancia.py): bbox do YOLO
+        distancia = ""
+        try:
+            import json as _json
+            from distancia import altura_estimada, distancia_pe
+            meta_j = _json.loads(ev.get("meta") or "{}")
+            bbox = (meta_j.get("evidencia") or {}).get("bbox")
+            if bbox:
+                d = distancia_pe(bbox[3])
+                if d is not None:
+                    linha = f"Distância: {d:.1f} m da câmera"
+                    h = altura_estimada(bbox[1], bbox[3], d)
+                    if h is not None:
+                        linha += f" | Altura estimada: {h:.2f} m (±15cm)"
+                    distancia = linha + "\n"
+        except Exception:
+            distancia = ""
         caption = (
             f"{titulo} — evento #{event_id}\n"
             f"{aviso}"
             f"{captured_line}\n"
             f"Recebido: {observed} | Zona: {ev.get('zone', '?')}\n"
+            f"{distancia}"
             f"Processamento: {processamento}\n"
             f"Quem: {quem}\n"
         )
@@ -345,6 +414,7 @@ class MonitorPipeline:
             return
         self._set_alert_state(event_id, "pending")
         ev = self.store.event_by_id(event_id) or {}
+        sug = None
         try:
             from events.identity import identify
             m = await asyncio.to_thread(identify,
@@ -356,6 +426,7 @@ class MonitorPipeline:
             elif m.status == "uncertain":
                 if m.score >= 0.90 and m.name:
                     # sugestão honesta: histograma forte, mas sem rosto não se afirma
+                    sug = m.name
                     quem = (f"provável {m.name} (aparência {m.score:.0%} — "
                             f"sem rosto; confirme)")
                 else:
@@ -368,8 +439,9 @@ class MonitorPipeline:
         burst = self._alert_burst.pop(event_type, 0)
         if burst:
             caption += f"\n\n(+{burst} eventos similares desde o último alerta — suprimidos)"
+        botoes = self._botoes_identidade(event_id, sug)
         if imgs.context:
-            ok = await asyncio.to_thread(send_photo, str(imgs.context), caption)
+            ok = await asyncio.to_thread(send_photo, str(imgs.context), caption, botoes)
         else:
             from notifier import send
             ok = await asyncio.to_thread(send, caption)
@@ -541,6 +613,7 @@ class MonitorPipeline:
             elif m.status == "uncertain":
                 if m.score >= 0.90 and m.name:
                     # sugestão honesta: histograma forte, mas sem rosto não se afirma
+                    sug = m.name
                     quem = (f"provável {m.name} (aparência {m.score:.0%} — "
                             f"sem rosto; confirme)")
                 else:
@@ -918,6 +991,12 @@ class MonitorPipeline:
         decoder = H264StreamDecoder()
         vlm_task = asyncio.create_task(self._vlm_worker())
         self._vlm_task = vlm_task
+        # botões dos alertas: listener de toques (identificação em 1 toque)
+        import threading
+
+        from notifier import poll_callbacks
+        threading.Thread(target=poll_callbacks, args=(self._on_callback,),
+                         daemon=True, name="tg-callbacks").start()
         watchdog = asyncio.create_task(self._queue_watchdog())
         logger.info(
             "pipeline rodando (detecção a %d FPS) | frame_age=%.1fs | fila_análise=%d"

@@ -1,0 +1,21 @@
+{
+  "modo": "pessoa+marcas+k1",
+  "marcas_m": [
+    3.3,
+    5.3,
+    8.3
+  ],
+  "estatura_m": 1.7,
+  "pose": {
+    "foco_px": 1173.6,
+    "k1": -1.0,
+    "pitch_graus": 38.43,
+    "yaw_graus": 46.39,
+    "altura_camera_m": 5.0,
+    "laterais_m": [
+      4.94,
+      6.0
+    ],
+    "residuo_max_px": 154.05
+  }
+}
