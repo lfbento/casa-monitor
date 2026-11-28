@@ -7,3 +7,7 @@ reports/
 *.db
 *.pt
 .omp/
+# calibração: só código/configuração — frames são imagens pessoais
+calib/frames*/
+calib/seg_*.jpg
+calib/exemplo_*.jpg
