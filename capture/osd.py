@@ -82,11 +82,13 @@ def _match_cell(image: np.ndarray, y0: int, y1: int, x0: int,
     return best, best_score
 
 
-def read_osd(image: np.ndarray) -> tuple[Optional[datetime], Optional[str]]:
+def read_osd(image: np.ndarray, now: Optional[datetime] = None
+             ) -> tuple[Optional[datetime], Optional[str]]:
     """Lê ``YYYY/MM/DD HH:MM:SS`` do OSD.
 
     Retorna ``(datetime local, None)`` ou ``(None, motivo)``. O motivo é para
     diagnóstico (contador de falhas no watchdog); nunca vira um horário.
+    ``now`` (opcional) ativa a sanidade contra o relógio de parede.
     """
     if image.ndim == 3:
         image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -126,7 +128,28 @@ def read_osd(image: np.ndarray) -> tuple[Optional[datetime], Optional[str]]:
         return None, f"data invalida {text}"
     if not 2020 <= parsed.year <= 2100:
         return None, f"ano fora da faixa {text}"
-    return parsed.astimezone(), None
+    parsed = parsed.astimezone()
+    if now is not None:
+        # Sanidade contra o relógio de parede. O dígito do DIA pode casar
+        # como outro glifo ("27"→"22") passando no gate de confiança: a hora
+        # fica certa e a data vira lixo → idade falsa de dias → loop de
+        # resync + restart do Miloco (bug medido em 2026-11-27).
+        # (1) data implausível: diferença > 24h em qualquer direção — o
+        #     desvio documentado do NVR (~8h à frente) segue passando;
+        # (2) dia do mês diferente com a hora do dia batendo (<5min) = o
+        #     dígito do dia foi mal lido. Cai no caminho seguro "idade
+        #     desconhecida" (sem enforcement de frescor) em vez de alarme
+        #     falso. Verdadeiro backlog de dias também cai aqui — aceitável:
+        #     com stream ao vivo, backlog assim é indistinguível de erro.
+        delta_s = (parsed - now).total_seconds()
+        if abs(delta_s) > 24 * 3600:
+            return None, f"data implausivel {text}"
+        if parsed.date() != now.date():
+            s = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
+            n = now.hour * 3600 + now.minute * 60 + now.second
+            if abs(s - n) < 300:
+                return None, f"dia inconsistente {text}"
+    return parsed, None
 
 
 class OsdClock:
@@ -158,7 +181,7 @@ class OsdClock:
         mono = time.monotonic() if monotonic is None else monotonic
         if mono - self._last_read_mono >= self.interval_s:
             self._last_read_mono = mono
-            captured, error = read_osd(frame)
+            captured, error = read_osd(frame, now=datetime.now().astimezone())
             if captured is None:
                 self.failures += 1
                 self.last_error = error
